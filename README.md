@@ -22,8 +22,8 @@
 ## 工作原理
 
 ```
-ssh user@VPS -p 2222  ──►  公网服务端 :2222  ──控制通道──►  内网客户端  ──►  127.0.0.1:22
-ssh user@VPS -p 2223  ──►  公网服务端 :2223  ──控制通道──►  另一台 NAS ──►  127.0.0.1:22
+ssh user@VPS -p 2222  ──►  公网服务端 :2222  ──控制通道──►  内网主机 A  ──►  127.0.0.1:22
+ssh user@VPS -p 2223  ──►  公网服务端 :2223  ──控制通道──►  内网主机 B  ──►  127.0.0.1:22
 ```
 
 1. 客户端主动连接服务端控制端口（默认 `7443/tcp`）。
@@ -100,7 +100,7 @@ rssh selftest
 
 ```bash
 sudo mkdir -p /etc/rssh
-sudo rssh init-server --out /etc/rssh --public-host 你的公网IP --id home-pc --remote-port 2222 --local 127.0.0.1:22
+sudo rssh init-server --out /etc/rssh --public-host 你的公网IP --id host-a --remote-port 2222 --local 127.0.0.1:22
 ```
 
 前台试跑：
@@ -119,10 +119,10 @@ sudo rssh service status --role server --config /etc/rssh/server.conf
 增加第二台机器时，编辑 `server.conf`，分配不同端口：
 
 ```
-client=home-pc  已生成的token  2222
-client=nas      另一段token    2223
+client=host-a  已生成的token  2222
+client=host-b  另一段token    2223
 # 可选：只允许指定出口 IP 访问该隧道口
-# client=nas  另一段token  2223  203.0.113.10/32
+# client=host-b  另一段token  2223  203.0.113.10/32
 ```
 
 将对应的 `client.conf` 拷到内网主机。`min_port` / `max_port` 限制可绑定范围，默认 `2200-2299`。
@@ -151,7 +151,7 @@ rssh.exe service install --role client --config C:\rssh\client.conf
 也可不写配置文件：
 
 ```powershell
-rssh.exe client --server 1.2.3.4:7443 --id home-pc --token 你的token --remote-port 2222 --local 127.0.0.1:22
+rssh.exe client --server 1.2.3.4:7443 --id host-a --token 你的token --remote-port 2222 --local 127.0.0.1:22
 ```
 
 **Linux：**
@@ -172,7 +172,7 @@ Windows 服务名：`rssh-client` / `rssh-server`（安装需要管理员权限�
 ssh 内网用户名@公网IP -p 2222
 ```
 
-第二台 NAS：
+第二台内网主机：
 
 ```bash
 ssh user@公网IP -p 2223
@@ -199,7 +199,7 @@ min_port=2200
 max_port=2299
 max_conns=32
 # allowed_cidrs=0.0.0.0/0
-client=home-pc TOKENHEX 2222
+client=host-a TOKENHEX 2222
 ```
 
 ### `client.conf`
@@ -217,7 +217,7 @@ client=home-pc TOKENHEX 2222
 
 ```
 server=1.2.3.4:7443
-id=home-pc
+id=host-a
 token=TOKENHEX
 remote_port=2222
 local=127.0.0.1:22
