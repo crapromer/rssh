@@ -1,0 +1,9 @@
+/build/
+/out/
+*.obj
+*.exe
+*.pdb
+*.ilk
+rssh
+client.conf
+server.conf
