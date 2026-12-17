@@ -23,3 +23,6 @@ else()
   find_package(Threads REQUIRED)
   target_link_libraries(rssh PRIVATE Threads::Threads)
 endif()
+
+include(GNUInstallDirs)
+install(TARGETS rssh RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
