@@ -39,3 +39,16 @@ bool load_client_config(const std::string& path, ClientConfig& cfg, std::string&
 bool write_text_file(const std::string& path, const std::string& content);
 std::string make_server_conf(const ServerConfig& cfg);
 std::string make_client_conf(const ClientConfig& cfg);
+
+std::string rssh_dir();
+std::string role_path();
+std::string server_conf_path();
+std::string client_conf_path();
+bool parse_u16(const std::string& s, uint16_t& out);
+bool valid_name(const std::string& id);
+bool role_initialized();
+bool read_role(std::string& role, std::string& err);
+bool ensure_rssh_dir(std::string& err);
+bool write_role(const std::string& role, std::string& err);
+bool save_server_config(const ServerConfig& cfg, std::string& err);
+bool save_client_config(const ClientConfig& cfg, std::string& err);
