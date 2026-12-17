@@ -10,6 +10,7 @@
 #ifndef _WIN32
 #include <signal.h>
 #include <sys/stat.h>
+#include <sys/un.h>
 #include <limits.h>
 #endif
 
@@ -270,6 +271,31 @@ void shutdown_both(sock_t fd) {
   shutdown(fd, SD_BOTH);
 #else
   shutdown(fd, SHUT_RDWR);
+#endif
+}
+
+void poke_listener(sock_t fd) {
+  sockaddr_storage ss {};
+  socklen_t sl = sizeof(ss);
+  if (getsockname(fd, (sockaddr*)&ss, &sl) != 0) return;
+  if (ss.ss_family == AF_INET) {
+    auto* in = (sockaddr_in*)&ss;
+    uint16_t port = ntohs(in->sin_port);
+    if (in->sin_addr.s_addr == htonl(INADDR_ANY)) {
+      tcp_connect("127.0.0.1", port, 1000);
+      return;
+    }
+    char ip[INET_ADDRSTRLEN];
+    if (inet_ntop(AF_INET, &in->sin_addr, ip, sizeof(ip))) tcp_connect(ip, port, 1000);
+    return;
+  }
+#ifndef _WIN32
+  if (ss.ss_family == AF_UNIX) {
+    int c = ::socket(AF_UNIX, SOCK_STREAM, 0);
+    if (c < 0) return;
+    ::connect(c, (sockaddr*)&ss, sl);
+    ::close(c);
+  }
 #endif
 }
 

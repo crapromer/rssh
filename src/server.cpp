@@ -1,8 +1,10 @@
 #include "roles.h"
 
+#include "control.h"
 #include "crypto.h"
 #include "proto.h"
 
+#include <algorithm>
 #include <chrono>
 #include <condition_variable>
 #include <cstring>
@@ -10,6 +12,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <sstream>
 #include <thread>
 #include <unordered_map>
 
@@ -34,6 +37,7 @@ struct NonceCache {
 };
 
 struct Pending {
+  std::string client_id;
   Socket pub;
   std::mutex mu;
   std::condition_variable cv;
@@ -50,6 +54,8 @@ struct Session : std::enable_shared_from_this<Session> {
   SecureChan chan;
   std::atomic<int> conns{0};
   std::atomic<bool> alive{true};
+  std::mutex fwd_mu;
+  std::vector<sock_t> fwds;
 };
 
 struct Tunnel {
@@ -59,6 +65,7 @@ struct Tunnel {
   std::thread th;
   std::shared_ptr<Session> sess;
   std::mutex mu;
+  std::atomic<bool> stop{false};
 };
 
 struct ServerState {
@@ -70,11 +77,28 @@ struct ServerState {
   std::map<std::string, std::shared_ptr<Session>> sessions;  // hex session
   std::map<std::string, std::shared_ptr<Pending>> pending;
   int max_conns = 32;
+  std::mutex admin_mu;
 };
 
 std::string sid_hex(const uint8_t id[16]) { return to_hex(id, 16); }
 
+void track_fwd(const std::shared_ptr<Session>& sess, sock_t fd) {
+  std::lock_guard<std::mutex> lk(sess->fwd_mu);
+  sess->fwds.push_back(fd);
+}
+
+void untrack_fwd(const std::shared_ptr<Session>& sess, sock_t fd) {
+  std::lock_guard<std::mutex> lk(sess->fwd_mu);
+  sess->fwds.erase(std::remove(sess->fwds.begin(), sess->fwds.end(), fd), sess->fwds.end());
+}
+
+void shutdown_fwds(Session& sess) {
+  std::lock_guard<std::mutex> lk(sess.fwd_mu);
+  for (sock_t fd : sess.fwds) shutdown_both(fd);
+}
+
 void pipe_public(ServerState& st, std::shared_ptr<Session> sess, Socket pub, uint16_t port) {
+  if (!sess->alive.load()) return;
   if (sess->conns.load() >= st.max_conns) {
     log_line("reject %s: too many connections", sess->client_id.c_str());
     return;
@@ -85,6 +109,7 @@ void pipe_public(ServerState& st, std::shared_ptr<Session> sess, Socket pub, uin
   om.remote_port = port;
   om.peer = peer_string(pub.get());
   auto pend = std::make_shared<Pending>();
+  pend->client_id = sess->client_id;
   pend->pub = std::move(pub);
   std::string cid = sid_hex(om.conn_id);
   {
@@ -120,17 +145,22 @@ void pipe_public(ServerState& st, std::shared_ptr<Session> sess, Socket pub, uin
     local = std::move(pend->data);
   }
   pend->cv.notify_all();
+  track_fwd(sess, pend->pub.get());
+  track_fwd(sess, local.get());
   splice_sockets(pend->pub.get(), local.get());
+  untrack_fwd(sess, pend->pub.get());
+  untrack_fwd(sess, local.get());
   sess->conns--;
 }
 
 void accept_loop(ServerState& st, std::shared_ptr<Tunnel> tun) {
-  while (!g_stop.load() && tun->listener.valid()) {
+  while (!g_stop.load() && !tun->stop.load() && tun->listener.valid()) {
     Socket pub = tcp_accept(tun->listener.get());
     if (!pub.valid()) {
-      if (g_stop.load()) break;
+      if (g_stop.load() || tun->stop.load()) break;
       continue;
     }
+    if (g_stop.load() || tun->stop.load()) break;
     std::shared_ptr<Session> sess;
     std::vector<Cidr> extra;
     {
@@ -140,8 +170,11 @@ void accept_loop(ServerState& st, std::shared_ptr<Tunnel> tun) {
     if (!sess || !sess->alive) {
       continue;
     }
-    auto it = st.clients.find(tun->client_id);
-    if (it != st.clients.end()) extra = it->second.allowed;
+    {
+      std::lock_guard<std::mutex> lk(st.mu);
+      auto it = st.clients.find(tun->client_id);
+      if (it != st.clients.end()) extra = it->second.allowed;
+    }
     std::vector<Cidr> allow = st.cfg.allowed;
     allow.insert(allow.end(), extra.begin(), extra.end());
     // If global list is empty, extra empty => allow all. If either is set, match union.
@@ -243,13 +276,21 @@ void handle_control(ServerState& st, Socket sock) {
     write_raw_msg(sock.get(), MsgType::AuthErr, (const uint8_t*)e, strlen(e));
     return;
   }
-  auto it = st.clients.find(req.client_id);
-  if (it == st.clients.end()) {
+  ClientRecord rec;
+  bool known = false;
+  {
+    std::lock_guard<std::mutex> lk(st.mu);
+    auto it = st.clients.find(req.client_id);
+    if (it != st.clients.end()) {
+      rec = it->second;
+      known = true;
+    }
+  }
+  if (!known) {
     const char* e = "unknown client";
     write_raw_msg(sock.get(), MsgType::AuthErr, (const uint8_t*)e, strlen(e));
     return;
   }
-  auto& rec = it->second;
   if (req.remote_port != rec.remote_port) {
     const char* e = "port not allowed";
     write_raw_msg(sock.get(), MsgType::AuthErr, (const uint8_t*)e, strlen(e));
@@ -316,6 +357,148 @@ void handle_control(ServerState& st, Socket sock) {
   log_line("client %s offline", rec.id.c_str());
 }
 
+bool client_online(ServerState& st, const std::string& id) {
+  for (auto& kv : st.sessions) {
+    if (kv.second->client_id == id && kv.second->alive.load()) return true;
+  }
+  return false;
+}
+
+bool persist_server(ServerState& st, std::string& err) {
+  ServerConfig cfg;
+  {
+    std::lock_guard<std::mutex> lk(st.mu);
+    cfg = st.cfg;
+    cfg.clients.clear();
+    for (auto& kv : st.clients) cfg.clients.push_back(kv.second);
+  }
+  return save_server_config(cfg, err);
+}
+
+void drop_client(ServerState& st, const std::string& id) {
+  std::shared_ptr<Tunnel> tun;
+  std::vector<std::shared_ptr<Session>> sessions;
+  std::vector<std::shared_ptr<Pending>> pending;
+  {
+    std::lock_guard<std::mutex> lk(st.mu);
+    st.clients.erase(id);
+    for (auto it = st.tunnels.begin(); it != st.tunnels.end();) {
+      if (it->second->client_id == id) {
+        tun = it->second;
+        it = st.tunnels.erase(it);
+      } else {
+        ++it;
+      }
+    }
+    for (auto it = st.sessions.begin(); it != st.sessions.end();) {
+      if (it->second->client_id == id) {
+        sessions.push_back(it->second);
+        it = st.sessions.erase(it);
+      } else {
+        ++it;
+      }
+    }
+    for (auto it = st.pending.begin(); it != st.pending.end();) {
+      if (it->second->client_id == id) {
+        pending.push_back(it->second);
+        it = st.pending.erase(it);
+      } else {
+        ++it;
+      }
+    }
+    if (tun) {
+      std::lock_guard<std::mutex> tlk(tun->mu);
+      if (tun->sess) {
+        sessions.push_back(tun->sess);
+        tun->sess.reset();
+      }
+    }
+  }
+  for (auto& sess : sessions) {
+    sess->alive = false;
+    shutdown_fwds(*sess);
+    if (sess->ctrl.valid()) shutdown_both(sess->ctrl.get());
+  }
+  for (auto& pend : pending) {
+    std::lock_guard<std::mutex> lk(pend->mu);
+    pend->aborted = true;
+    if (pend->pub.valid()) shutdown_both(pend->pub.get());
+    if (pend->data.valid()) shutdown_both(pend->data.get());
+    pend->cv.notify_all();
+  }
+  if (tun) {
+    tun->stop = true;
+    if (tun->listener.valid()) poke_listener(tun->listener.get());
+    if (tun->th.joinable()) tun->th.join();
+    tun->listener.close();
+  }
+}
+
+std::string server_admin(ServerState& st, const std::string& line) {
+  std::lock_guard<std::mutex> admin(st.admin_mu);
+  std::istringstream in(line);
+  std::string cmd;
+  in >> cmd;
+  if (cmd == "ADD") {
+    std::string id, ports;
+    if (!(in >> id >> ports)) return "ERR missing arguments\n";
+    uint16_t port = 0;
+    if (!parse_u16(ports, port)) return "ERR invalid port\n";
+    if (!valid_name(id)) return "ERR invalid id\n";
+    std::string token;
+    {
+      std::lock_guard<std::mutex> lk(st.mu);
+      if (port < st.cfg.min_port || port > st.cfg.max_port) return "ERR port out of range\n";
+      if (st.clients.count(id)) return "ERR id exists\n";
+      for (auto& kv : st.clients) {
+        if (kv.second.remote_port == port) return "ERR port in use\n";
+      }
+      ClientRecord rec;
+      rec.id = id;
+      rec.token = random_hex(32);
+      rec.remote_port = port;
+      token = rec.token;
+      st.clients[id] = std::move(rec);
+    }
+    std::string err;
+    if (!persist_server(st, err)) return "ERR " + err + " token=" + token + "\n";
+    log_line("added %s port %u", id.c_str(), port);
+    return "OK " + token + "\n";
+  }
+  if (cmd == "REMOVE") {
+    std::string id;
+    if (!(in >> id) || !valid_name(id)) return "ERR invalid id\n";
+    {
+      std::lock_guard<std::mutex> lk(st.mu);
+      if (!st.clients.count(id)) return "ERR unknown id\n";
+    }
+    drop_client(st, id);
+    std::string err;
+    if (!persist_server(st, err)) return "ERR " + err + "\n";
+    log_line("removed %s", id.c_str());
+    return "OK\n";
+  }
+  if (cmd == "LIST") {
+    std::ostringstream out;
+    out << "OK";
+    std::lock_guard<std::mutex> lk(st.mu);
+    for (auto& kv : st.clients) {
+      out << " " << kv.first << " " << kv.second.remote_port << " " << (client_online(st, kv.first) ? "online" : "offline");
+    }
+    out << "\n";
+    return out.str();
+  }
+  if (cmd == "TOKEN") {
+    std::string id;
+    if (!(in >> id) || !valid_name(id)) return "ERR invalid id\n";
+    std::lock_guard<std::mutex> lk(st.mu);
+    auto it = st.clients.find(id);
+    if (it == st.clients.end()) return "ERR unknown id\n";
+    return "OK " + it->second.token + "\n";
+  }
+  return "ERR not a server command\n";
+}
+
 }  // namespace
 
 int run_server(const ServerConfig& cfg) {
@@ -329,25 +512,40 @@ int run_server(const ServerConfig& cfg) {
     return 1;
   }
   log_line("control listening on %s:%u", cfg.listen_host.c_str(), cfg.listen_port);
+  ControlGate gate;
+  std::thread control([&st, &gate] {
+    serve_control([&st](const std::string& line) { return server_admin(st, line); }, gate);
+  });
+  if (!gate.wait_ok()) {
+    control.join();
+    return 1;
+  }
   std::thread waiter([&] {
     while (!g_stop.load()) std::this_thread::sleep_for(std::chrono::milliseconds(200));
-    shutdown_both(ln.get());
-    ln.close();
+    if (ln.valid()) poke_listener(ln.get());
   });
   while (!g_stop.load()) {
     Socket c = tcp_accept(ln.get());
-    if (!c.valid()) continue;
+    if (!c.valid()) {
+      if (g_stop.load()) break;
+      continue;
+    }
+    if (g_stop.load()) break;
     std::thread([&st, s = std::move(c)]() mutable { handle_control(st, std::move(s)); }).detach();
   }
   waiter.join();
+  ln.close();
+  std::vector<std::shared_ptr<Tunnel>> tunnels;
   {
     std::lock_guard<std::mutex> lk(st.mu);
-    for (auto& kv : st.tunnels) {
-      kv.second->listener.close();
-    }
+    for (auto& kv : st.tunnels) tunnels.push_back(kv.second);
   }
-  for (auto& kv : st.tunnels) {
-    if (kv.second->th.joinable()) kv.second->th.join();
+  for (auto& tun : tunnels) {
+    tun->stop = true;
+    if (tun->listener.valid()) poke_listener(tun->listener.get());
+    if (tun->th.joinable()) tun->th.join();
+    tun->listener.close();
   }
+  control.join();
   return 0;
 }

@@ -1,21 +1,105 @@
 #include "roles.h"
 
+#include "control.h"
 #include "crypto.h"
 #include "proto.h"
 
 #include <chrono>
+#include <condition_variable>
 #include <cstring>
 #include <ctime>
+#include <memory>
+#include <sstream>
 #include <thread>
 
-int run_client(const ClientConfig& cfg) {
-  int backoff = cfg.reconnect_ms > 0 ? cfg.reconnect_ms : 1000;
+namespace {
+
+struct ClientRuntime {
+  std::mutex mu;
+  std::condition_variable cv;
+  std::mutex admin_mu;
+  ClientConfig cfg;
+  uint64_t epoch = 1;
+  sock_t ctrl = INVALID_SOCKET;
+};
+
+bool ready(const ClientConfig& cfg) { return !cfg.server_host.empty() && !cfg.token.empty(); }
+
+std::string client_admin(ClientRuntime& rt, const std::string& line) {
+  std::lock_guard<std::mutex> admin(rt.admin_mu);
+  std::istringstream in(line);
+  std::string cmd;
+  in >> cmd;
+  if (cmd != "CONFIG") return "ERR not a client command\n";
+  std::string host, ports, id, token, rports;
+  if (!(in >> host >> ports >> id >> token >> rports)) return "ERR missing arguments\n";
+  uint16_t server_port = 0, public_port = 0;
+  if (!parse_u16(ports, server_port) || !parse_u16(rports, public_port)) return "ERR invalid port\n";
+  if (!valid_name(id) || host.empty()) return "ERR invalid id\n";
+  sock_t fd = INVALID_SOCKET;
+  ClientConfig copy;
+  {
+    std::lock_guard<std::mutex> lk(rt.mu);
+    rt.cfg.server_host = host;
+    rt.cfg.server_port = server_port;
+    rt.cfg.id = id;
+    rt.cfg.token = token;
+    rt.cfg.remote_port = public_port;
+    rt.cfg.local_host = "127.0.0.1";
+    rt.cfg.local_port = 22;
+    rt.epoch++;
+    fd = rt.ctrl;
+    copy = rt.cfg;
+    rt.cv.notify_all();
+  }
+  if (fd != INVALID_SOCKET) shutdown_both(fd);
+  std::string err;
+  if (!save_client_config(copy, err)) return "ERR " + err + "\n";
+  log_line("config %s -> %s:%u public :%u", id.c_str(), host.c_str(), server_port, public_port);
+  return "OK\n";
+}
+
+}  // namespace
+
+int run_client(const ClientConfig& initial) {
+  auto rt = std::make_shared<ClientRuntime>();
+  rt->cfg = initial;
+  ControlGate gate;
+  std::thread control([rt, &gate] {
+    serve_control([rt](const std::string& line) { return client_admin(*rt, line); }, gate);
+  });
+  if (!gate.wait_ok()) {
+    control.join();
+    return 1;
+  }
+  if (!ready(rt->cfg)) log_line("waiting for config");
+  int backoff = initial.reconnect_ms > 0 ? initial.reconnect_ms : 1000;
+  uint64_t seen = 0;
   while (!g_stop.load()) {
+    ClientConfig cfg;
+    uint64_t epoch = 0;
+    {
+      std::unique_lock<std::mutex> lk(rt->mu);
+      rt->cv.wait_for(lk, std::chrono::milliseconds(200), [&] { return g_stop.load() || ready(rt->cfg); });
+      if (g_stop.load()) break;
+      if (!ready(rt->cfg)) continue;
+      cfg = rt->cfg;
+      epoch = rt->epoch;
+    }
+    if (epoch != seen) {
+      backoff = cfg.reconnect_ms > 0 ? cfg.reconnect_ms : 1000;
+      seen = epoch;
+    }
     log_line("connecting %s:%u ...", cfg.server_host.c_str(), cfg.server_port);
     Socket ctrl = tcp_connect(cfg.server_host, cfg.server_port, 15000);
     if (!ctrl.valid()) {
       log_line("dial failed: %s", last_net_error().c_str());
     } else {
+      {
+        std::lock_guard<std::mutex> lk(rt->mu);
+        if (rt->epoch != epoch || g_stop.load()) continue;
+        rt->ctrl = ctrl.get();
+      }
       set_timeouts(ctrl.get(), 30000, 30000);
       AuthReq req;
       req.client_id = cfg.id;
@@ -24,6 +108,7 @@ int run_client(const ClientConfig& cfg) {
       req.remote_port = cfg.remote_port;
       sign_auth(req, cfg.token);
       auto ap = encode_auth(req);
+      bool session_done = false;
       if (!write_raw_msg(ctrl.get(), MsgType::Auth, ap.data(), ap.size())) {
         log_line("send auth failed");
       } else {
@@ -94,17 +179,29 @@ int run_client(const ClientConfig& cfg) {
             shutdown_both(ctrl.get());
             ping.join();
             log_line("disconnected");
+            session_done = true;
           }
         }
       }
+      {
+        std::lock_guard<std::mutex> lk(rt->mu);
+        if (rt->ctrl == ctrl.get()) rt->ctrl = INVALID_SOCKET;
+      }
+      (void)session_done;
     }
     if (g_stop.load()) break;
-    log_line("retry in %d ms", backoff);
-    for (int i = 0; i < backoff / 100 && !g_stop.load(); i++) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    {
+      std::unique_lock<std::mutex> lk(rt->mu);
+      if (rt->epoch != epoch) continue;
+      log_line("retry in %d ms", backoff);
+      rt->cv.wait_for(lk, std::chrono::milliseconds(backoff), [&] { return g_stop.load() || rt->epoch != epoch; });
+      if (rt->epoch != epoch) continue;
+    }
     if (backoff < 30000) {
       backoff *= 2;
       if (backoff > 30000) backoff = 30000;
     }
   }
+  control.join();
   return 0;
 }

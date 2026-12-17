@@ -9,6 +9,7 @@ add_executable(rssh
   src/crypto.cpp
   src/net.cpp
   src/config.cpp
+  src/control.cpp
   src/proto.cpp
   src/server.cpp
   src/client.cpp

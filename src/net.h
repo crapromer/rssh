@@ -54,6 +54,7 @@ bool send_all(sock_t fd, const void* data, size_t n);
 bool recv_all(sock_t fd, void* data, size_t n);
 void splice_sockets(sock_t a, sock_t b);
 void shutdown_both(sock_t fd);
+void poke_listener(sock_t fd);
 
 struct Cidr {
   uint32_t net = 0;
