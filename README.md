@@ -61,8 +61,10 @@ ssh user@VPS -p 2223  ──►  公网服务端 :2223  ──控制通道──
 sudo apt install -y g++ cmake make
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build
-sudo cp build/rssh /usr/local/bin/rssh
+sudo cmake --install build
 ```
+
+装好后可以直接执行 `rssh`。`rssh selftest` 输出 `ok` 时，内置 SHA-256 / HMAC / AEAD 校验通过。
 
 ### Windows
 
@@ -77,182 +79,114 @@ build.bat
 ```bat
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build --config Release
+cmake --install build
 ```
-
-### 自检
-
-```bash
-rssh selftest
-```
-
-应输出 `ok`。该命令校验内置 SHA-256 / HMAC / AEAD 实现。
 
 ## 快速开始
 
-### 1. 公网服务器
+一台机器只做一边。`init` 记下角色。已经 init 过再执行会失败。
 
-安全组 / 防火墙放行：
+公网端口只能用 `2200`–`2299`。控制端口固定 `7443`。私网连上后，流量转到本机 `127.0.0.1:22`。
 
-- `7443/tcp`（控制面）
-- 每台机器对应的隧道端口，例如 `2222-2223/tcp`
+`add`、`list`、`remove`、`token`、`config` 都作用在本机正在运行的进程上，马上生效，成功后再写入配置文件。服务没在跑时，这些命令失败，文件保持原样。
 
-生成 token 与配置：
+### 1. 公网机器
 
-```bash
-sudo mkdir -p /etc/rssh
-sudo rssh init-server --out /etc/rssh --public-host 你的公网IP --id host-a --remote-port 2222 --local 127.0.0.1:22
-```
-
-前台试跑：
+安全组 / 防火墙放行 `7443/tcp`，以及每台机器的公网端口，例如 `2222/tcp`。
 
 ```bash
-sudo rssh server --config /etc/rssh/server.conf
+sudo rssh init server
+sudo rssh service install
+sudo rssh service start
+sudo rssh add --id host-a --public-port 2222
 ```
 
-安装为 systemd 服务：
+`add` 会生成 token 并打印。再加一台就换一个 id 和公网端口。
 
 ```bash
-sudo rssh service install --role server --config /etc/rssh/server.conf
-sudo rssh service status --role server --config /etc/rssh/server.conf
+sudo rssh list
+sudo rssh token host-a
+sudo rssh remove host-a
+sudo rssh service stop
+sudo rssh service restart
+sudo rssh service status
 ```
 
-增加第二台机器时，编辑 `server.conf`，分配不同端口：
+`list` 每行是：id、公网端口、`online` 或 `offline`。`remove` 会立刻关掉该公网端口并断开这台机器。要换端口或换 token，先 `remove` 再 `add`。
 
-```
-client=host-a  已生成的token  2222
-client=host-b  另一段token    2223
-# 可选：只允许指定出口 IP 访问该隧道口
-# client=host-b  另一段token  2223  203.0.113.10/32
-```
-
-将对应的 `client.conf` 拷到内网主机。`min_port` / `max_port` 限制可绑定范围，默认 `2200-2299`。
-
-也可在全局限制所有隧道口的来源：
-
-```
-allowed_cidrs=203.0.113.0/24
-```
-
-### 2. 内网客户端
-
-把服务器上的 `client.conf` 拷到本机（Windows 可用 `C:\rssh\client.conf`），并确认：
-
-- `server` 为 `公网IP:7443`
-- `token` 与服务端该 `id` 一行一致
-- `local` 指向本机 sshd，一般为 `127.0.0.1:22`
-
-**Windows：**
-
-```powershell
-rssh.exe client --config C:\rssh\client.conf
-rssh.exe service install --role client --config C:\rssh\client.conf
-```
-
-也可不写配置文件：
-
-```powershell
-rssh.exe client --server 1.2.3.4:7443 --id host-a --token 你的token --remote-port 2222 --local 127.0.0.1:22
-```
-
-**Linux：**
+### 2. 私网机器
 
 ```bash
-sudo rssh service install --role client --config /etc/rssh/client.conf
+sudo rssh init client
+sudo rssh service install
+sudo rssh service start
+sudo rssh config --server 1.2.3.4:7443 --id host-a --token <add 打印的 token> --public-port 2222
 ```
 
-客户端防火墙只需允许出站。若要暴露同一内网中的另一台主机，把 `local` 改成例如 `192.168.1.10:22`。
-
-Windows 服务名：`rssh-client` / `rssh-server`（安装需要管理员权限）。
+四个参数都要带。公网端口必须和公网那次 `add` 的一致，token 必须是那次生成的。进程会立刻按这一套去连接。
 
 ### 3. 连接
 
-客户端日志出现 `online` 后：
+私网日志出现 `online` 后：
 
 ```bash
-ssh 内网用户名@公网IP -p 2222
-```
-
-第二台内网主机：
-
-```bash
-ssh user@公网IP -p 2223
+ssh 内网用户名@1.2.3.4 -p 2222
 ```
 
 ## 配置
+
+配置文件由进程在命令成功后写入。Linux 在 `/etc/rssh/`，Windows 在 `C:\rssh\`。下次 `start` 或 `restart` 按文件恢复。
+
+公网是 `server.conf`，私网是 `client.conf`。同目录的 `role` 记录本机是 `server` 还是 `client`。
 
 ### `server.conf`
 
 | 键 | 默认值 | 说明 |
 | --- | --- | --- |
 | `listen` | `0.0.0.0:7443` | 控制面监听地址 |
-| `min_port` | `2200` | 允许绑定的最小公网端口 |
-| `max_port` | `2299` | 允许绑定的最大公网端口 |
+| `min_port` | `2200` | 允许使用的最小公网端口 |
+| `max_port` | `2299` | 允许使用的最大公网端口 |
 | `max_conns` | `32` | 单隧道并发连接上限 |
 | `allowed_cidrs` | （空） | 全局隧道口来源白名单 |
-| `client` | （必填） | `id token remote_port [cidr...]` |
+| `client` | | `id token public_port [cidr...]` |
 
-示例：
-
-```
-listen=0.0.0.0:7443
-min_port=2200
-max_port=2299
-max_conns=32
-# allowed_cidrs=0.0.0.0/0
-client=host-a TOKENHEX 2222
-```
+可以没有 `client` 行。服务先启动，`add` 之后才会写入机器。
 
 ### `client.conf`
 
 | 键 | 默认值 | 说明 |
 | --- | --- | --- |
-| `server` | （必填） | 服务端控制面 `IP:端口` |
-| `id` | `home` | 客户端标识，须与服务端 `client=` 行一致 |
-| `token` | （必填） | 与服务端对应行相同的十六进制 token |
-| `remote_port` | `2222` | 公网隧道端口 |
-| `local` | `127.0.0.1:22` | 内网转发目标 |
+| `server` | | 公网控制面 `IP:端口` |
+| `id` | | 与公网 `add` 的 id 一致 |
+| `token` | | 与公网这台机器的 token 一致 |
+| `remote_port` | | 公网端口 |
+| `local` | `127.0.0.1:22` | 转发目标 |
 | `reconnect_ms` | `1000` | 断线重连间隔（毫秒） |
 
-示例：
-
-```
-server=1.2.3.4:7443
-id=host-a
-token=TOKENHEX
-remote_port=2222
-local=127.0.0.1:22
-reconnect_ms=1000
-```
-
-`server.conf` 与 `client.conf` 中的 token 等同口令。文件权限应保持 `0600`，不要提交到 Git。本仓库的 `.gitignore` 已忽略这两个文件名。
+`init client` 之后、`config` 之前，文件里还没有 `server` 和 `token`。这时进程在等待。
 
 ## 命令
 
-| 命令 | 作用 |
-| --- | --- |
-| `rssh init-server` | 生成 token、`server.conf`、`client.conf` |
-| `rssh token` | 生成新 token |
-| `rssh selftest` | 自检 SHA-256 / HMAC / AEAD |
-| `rssh server --config FILE` | 前台运行服务端 |
-| `rssh client --config FILE` | 前台运行客户端（断线自动重连） |
-| `rssh service install\|uninstall\|start\|stop\|restart\|status` | 系统服务 |
+| 命令 | 哪里用 | 作用 |
+| --- | --- | --- |
+| `rssh init server` | 公网 | 记下角色，写下还没有机器的初始配置 |
+| `rssh init client` | 私网 | 记下角色，写下还没有连接参数的初始配置 |
+| `rssh service install` | 两边 | 只注册服务，不启动。还没 init 会失败 |
+| `rssh service start` | 两边 | 拉起进程，并按配置文件恢复 |
+| `rssh service stop` | 两边 | 停掉进程 |
+| `rssh service restart` | 两边 | 停掉再拉起。正在用的 ssh 会断，私网会自己重连 |
+| `rssh service status` | 两边 | 看服务在不在跑 |
+| `rssh add --id NAME --public-port PORT` | 公网 | 生成 token，立刻认可这台机器。私网连上后才监听该公网端口 |
+| `rssh list` | 公网 | 查询 id、公网端口、是否在线 |
+| `rssh remove NAME` | 公网 | 立刻去掉这台机器，关掉端口并断开连接 |
+| `rssh token NAME` | 公网 | 查询这个 id 的 token |
+| `rssh config --server 地址:端口 --id NAME --token TOKEN --public-port PORT` | 私网 | 立刻断开并用这一套重新连接 |
 
-`init-server` 常用参数：
-
-```
---out DIR              输出目录（默认 deploy）
---public-host HOST     公网 IP 或域名（必填）
---listen HOST:PORT     控制面监听（默认 0.0.0.0:7443）
---id NAME              客户端标识（默认 home）
---remote-port N        公网隧道端口（默认 2222）
---local HOST:PORT      内网目标（默认 127.0.0.1:22）
-```
-
-`service` 需要 `--role server|client` 与 `--config FILE`。
+服务名是 `rssh`。Linux 为 systemd 单元 `rssh.service`，Windows 为服务 `rssh`。安装和启停需要管理员权限。
 
 ## 注意事项
 
-- 这不是 VPN：只转发你配置的那个本地端口。
+- 只把流量转到私网本机的 `127.0.0.1:22`。
 - 云厂商安全组、本机 sshd 的密钥登录、fail2ban 仍需自行配置。
 - 客户端与服务端时钟相差不要超过约 90 秒，否则握手会失败。
 - 服务端不执行远程命令，只转发 TCP。
